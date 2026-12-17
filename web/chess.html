@@ -65,9 +65,12 @@ function chessEngine() {
   const ROOK = [-16, -1, 1, 16], BISHOP = [-17, -15, 15, 17];
   const MATE = 30000, INF = 32000;
   const LEVELS = [
-    { depth: 2, ms: 80, noise: 110 },    // easy
-    { depth: 5, ms: 300, noise: 0 },     // medium
-    { depth: 16, ms: 1000, noise: 0 },   // hard
+    // Easy looks one move ahead, follows exchanges only a little way, picks loosely
+    // among the moves it likes, and every so often overlooks something outright.
+    { depth: 1, ms: 80, noise: 190, quiet: 1, slip: .22, slipNoise: 650 },   // easy
+    // Medium looks two moves ahead, follows exchanges through, and slips now and then.
+    { depth: 2, ms: 300, noise: 100, quiet: 8, slip: .12, slipNoise: 450 },   // medium
+    { depth: 16, ms: 1000, noise: 0, quiet: 8 },   // hard
   ];
 
   // Fixed random numbers, so a position hashes the same on the page and in the worker.
@@ -280,6 +283,34 @@ function chessEngine() {
     return out;
   }
 
+  // Why moving from f to t isn't allowed. Empty when the piece just doesn't move that way.
+  function why(f, t) {
+    const king = (board[f] & 7) === 6, base = side ? 112 : 0;
+    if (king && f === base + 4 && (t === base + 6 || t === base + 2)) {
+      const short = t > f;
+      if (!(castle & (short ? (side ? 4 : 1) : (side ? 8 : 2)))) return "castle-moved";
+      if (inCheck()) return "castle-check";
+      if ((short ? [5, 6] : [3, 2, 1]).some(o => board[base + o])) return "castle-blocked";
+      return "castle-through";
+    }
+    const buf = new Int32Array(256), n = generate(buf, 0, false);
+    for (let i = 0; i < n; i++) {
+      if (fromOf(buf[i]) === f && toOf(buf[i]) === t) return inCheck() ? "check" : king ? "king" : "pinned";
+    }
+    return "";
+  }
+  // The squares of the pieces giving check to the side to move.
+  function checkers() {
+    const k = kings[side >> 3], out = [];
+    if (!inCheck()) return out;
+    const real = side;
+    side ^= 8;
+    const buf = new Int32Array(256), n = generate(buf, 0, true);
+    side = real;
+    for (let i = 0; i < n; i++) if (toOf(buf[i]) === k && !out.includes(fromOf(buf[i]))) out.push(fromOf(buf[i]));
+    return out;
+  }
+
   const sqName = s => String.fromCharCode(97 + (s & 7)) + ((s >> 4) + 1);
   const uci = m => sqName(fromOf(m)) + sqName(toOf(m)) + (promoOf(m) ? " pnbrq"[promoOf(m)] : "");
   function playUci(text) {
@@ -322,7 +353,7 @@ function chessEngine() {
   let ttK, ttM, ttS, ttD, ttMask = (1 << 17) - 1;
   const moveBuf = new Int32Array(256 * 128), orderBuf = new Int32Array(256 * 128);
   const killA = new Int32Array(128), killB = new Int32Array(128), history = new Int32Array(16384);
-  let deadline = 0, stopped = false, nodes = 0;
+  let deadline = 0, stopped = false, nodes = 0, quiet = 8;
   const now = () => performance.now();
 
   function evaluate() {
@@ -389,7 +420,7 @@ function chessEngine() {
     if (ply >= 120) return evaluate();
     const check = inCheck();
     if (check) depth++;
-    if (depth <= 0) return quiesce(alpha, beta, ply, 8);
+    if (depth <= 0) return quiesce(alpha, beta, ply, quiet);
 
     const slot = lo & ttMask;
     let ttMove = 0;
@@ -451,14 +482,16 @@ function chessEngine() {
 
   function think(level) {
     if (!ttK) { const n = ttMask + 1; ttK = new Int32Array(n); ttM = new Int32Array(n); ttS = new Int16Array(n); ttD = new Int16Array(n); }
-    const cfg = LEVELS[level];
+    const cfg = typeof level === "object" ? level : LEVELS[level];
+    quiet = cfg.quiet;
     const start = now();
     deadline = start + cfg.ms; stopped = false; nodes = 0;
     killA.fill(0); killB.fill(0); history.fill(0);
     const root = legal();
     if (!root.length) return null;
     if (root.length === 1) return { uci: uci(root[0]), depth: 0, nodes: 0, ms: 0 };
-    const noise = Math.max(cfg.noise, played.length < 8 ? 24 : 0);
+    const slipped = cfg.slip && Math.random() < cfg.slip;
+    const noise = Math.max(slipped ? cfg.slipNoise : cfg.noise, played.length < 8 ? 24 : 0);
     let best = root[0], reached = 0;
     for (let d = 1; d <= cfg.depth; d++) {
       let alpha = -INF, top = -INF, pick = 0;
@@ -490,7 +523,7 @@ function chessEngine() {
   }
 
   setup();
-  return { board, setup, loadFen, legal, play, playUci, takeBack, status, think, perft, uci, inCheck,
+  return { board, setup, loadFen, legal, play, playUci, takeBack, status, think, perft, uci, inCheck, why, checkers, LEVELS,
     fromOf, toOf, promoOf, flagOf, get side() { return side; }, kings };
 }
 
@@ -563,6 +596,7 @@ uniform vec4 uB[32];    // x tilt angle, yz tilt direction, w glow
 uniform sampler2DArray uProf;
 uniform sampler2D uMarks;  // per square: dot, capture ring, selection, last move
 uniform vec4 uCheck;       // xz square, w strength
+uniform vec4 uThreat;      // xz square of the piece giving check, w strength
 uniform vec4 uPips;        // xyz brightness of the three level pips, w the bot light strip
 layout(location=0) out vec4 o;
 layout(location=1) out vec4 oId;   // which object this character shows, and how far away
@@ -676,7 +710,11 @@ vec3 shadeBoardTop(vec3 p,vec3 rd,float sh,out float dens){
     float dc=length(f-.5);
     if(uCheck.w>.002 && distance(q,uCheck.xy)<1.){
       float e=max(abs(q.x-uCheck.x),abs(q.y-uCheck.y));
-      col=mix(col,vec3(.95,.14,.08),uCheck.w*.72*smoothstep(.72,.1,e*1.2));
+      col=mix(col,vec3(.95,.14,.08),uCheck.w*.9*smoothstep(.56,.4,e));
+    }
+    if(uThreat.w>.002 && distance(q,uThreat.xy)<1.){
+      float e=max(abs(q.x-uThreat.x),abs(q.y-uThreat.y));
+      col=mix(col,vec3(.95,.14,.08),uThreat.w*.7*smoothstep(.56,.4,e));
     }
     vec3 mark=dark?vec3(1.,.6,.14):vec3(.58,.2,.03);
     if(m.r>.002) col=mix(col,mark,min(1.,m.r*1.5)*smoothstep(.235,.17,dc));
@@ -1020,7 +1058,7 @@ let humanWhite = true, twoPlayer = false, level = clamp(CFG.level, 0, 2), played
 let pieces = [], pieceAt = new Array(128).fill(null);
 let selected = -1, hovered = -1, targets = [], lastFrom = -1, lastTo = -1;
 let gameOver = null, overAge = 0, thinking = false, thinkStart = 0, requestId = 0, reply = null;
-let promo = null, press = null, status = "", textDirty = true;
+let promo = null, press = null, status = "", textDirty = true, note = null;
 const tableCount = [0, 0];
 
 const humanSide = () => humanWhite ? 0 : 8;
@@ -1135,6 +1173,7 @@ function playMove(m, instant) {
   lastFrom = rules.fromOf(m); lastTo = rules.toOf(m);
   selected = hovered = -1;
   press = null;
+  note = null;
 }
 
 function afterMove(instant) {
@@ -1155,6 +1194,27 @@ function chooseMove(m) {
   afterMove();
 }
 
+// A short line explaining why the move you just tried isn't allowed.
+const REASONS = {
+  check: "YOU ARE IN CHECK   -   THAT MOVE DOESN'T STOP IT",
+  pinned: "THAT WOULD LEAVE YOUR KING IN CHECK",
+  king: "YOUR KING WOULD BE IN CHECK THERE",
+  "castle-check": "YOU CAN'T CASTLE OUT OF CHECK",
+  "castle-moved": "CAN'T CASTLE   -   THE KING OR THAT ROOK HAS ALREADY MOVED",
+  "castle-blocked": "CAN'T CASTLE   -   THERE ARE PIECES IN THE WAY",
+  "castle-through": "CAN'T CASTLE   -   THE KING WOULD CROSS AN ATTACKED SQUARE",
+  stuck: "THAT PIECE HAS NO LEGAL MOVES",
+  "stuck-check": "YOU ARE IN CHECK   -   THAT PIECE CAN'T STOP IT",
+};
+function say(reason) {
+  note = REASONS[reason] ? { text: REASONS[reason], age: 0 } : null;
+  textDirty = true; wake();
+}
+const checkWord = () => {
+  const from = rules.checkers().map(s => PIECE_NAMES[rules.board[s] & 7]);
+  return from.length ? "CHECK FROM THE " + from.join(" AND ") : "";
+};
+
 const PROMO_CYCLE = [5, 4, 3, 2], PROMO_NAMES = { 5: "QUEEN", 4: "ROOK", 3: "BISHOP", 2: "KNIGHT" };
 function cyclePromotion() {
   const piece = pieceAt[promo.to];
@@ -1173,7 +1233,7 @@ function cyclePromotion() {
 
 function newGame() {
   rules.setup();
-  played = []; resigned = false; gameOver = null; promo = null; press = null; selected = hovered = -1; lastFrom = lastTo = -1;
+  played = []; resigned = false; gameOver = null; promo = null; press = null; note = null; selected = hovered = -1; lastFrom = lastTo = -1;
   if (!twoPlayer) humanWhite = !humanWhite;
   tableCount[0] = tableCount[1] = 0;
   for (const p of pieces) {
@@ -1327,6 +1387,7 @@ function click(fx, fy) {
     return;
   }
   const canMove = humanTurn() && !thinking;
+  note = null;
 
   // A legal destination wins over a piece that just happens to stand in front of it.
   const pool = canMove && selected >= 0 ? rules.legal().filter(m => rules.fromOf(m) === selected) : [];
@@ -1340,8 +1401,13 @@ function click(fx, fy) {
   const hold = s >= 0 ? kingHoldKind(pieceAt[s]) : "";
   if (hold) press = { sq: s, age: 0, x: fx, y: fy, hold };
   if (!canMove) return;
-  if (s >= 0 && pieceAt[s] && pieceAt[s].black === rules.side) selected = s === selected ? -1 : s;
-  else selected = -1;
+  if (s >= 0 && pieceAt[s] && pieceAt[s].black === rules.side) {
+    selected = s === selected ? -1 : s;
+    if (selected >= 0 && !rules.legal().some(m => rules.fromOf(m) === s)) say(rules.inCheck() ? "stuck-check" : "stuck");
+  } else {
+    if (selected >= 0 && s >= 0) say(rules.why(selected, s));
+    selected = -1;
+  }
   setMarks();
 }
 
@@ -1349,7 +1415,7 @@ function click(fx, fy) {
 let clock = 0, light = [0, 1, 0], pool = [0, 0];
 const marks = new Uint8Array(64 * 4), marksGoal = new Uint8Array(64 * 4);
 const dataA = new Float32Array(32 * 4), dataB = new Float32Array(32 * 4);
-let checkGlow = 0, checkX = 0, checkZ = 0, botLight = 1;
+let checkGlow = 0, checkX = 0, checkZ = 0, threatX = 0, threatZ = 0, botLight = 1;
 
 function statusText() {
   const lvl = LEVEL_NAMES[level];
@@ -1360,10 +1426,12 @@ function statusText() {
   }
   if (promo && pieceAt[promo.to]) return PROMO_NAMES[pieceAt[promo.to].type] + "   -   CLICK IT TO CHANGE";
   if (press && press.age > .25) return "KEEP HOLDING TO " + (press.hold === "resign" ? "RESIGN" : "PLAY " + (twoPlayer ? "THE BOT" : "A FRIEND"));
-  if (hoverLabel) return hoverLabel;
-  if (twoPlayer) return (rules.status().check ? "CHECK - " : "") + (rules.side ? "BLACK" : "WHITE") + " TO MOVE";
+  if (note) return note.text;
+  const check = thinking ? "" : checkWord();
+  if (hoverLabel) return (check && !hoverLabel.startsWith("CLICK") ? "CHECK   -   " : "") + hoverLabel;
+  if (twoPlayer) return (check ? check + "   -   " : "") + (rules.side ? "BLACK" : "WHITE") + " TO MOVE";
   if (thinking) return lvl + "   -   THINKING";
-  return lvl + "   -   " + (rules.status().check ? "CHECK - YOUR MOVE" : "YOUR MOVE");
+  return lvl + "   -   " + (check ? check + "   -   YOUR MOVE" : "YOUR MOVE");
 }
 
 function putText(text, col, row, rgb) {
@@ -1431,7 +1499,10 @@ function step(dt) {
   }
 
   const inCheck = !gameOver && rules.inCheck() ? 1 : 0;
-  if (inCheck) { const [x, z] = squareWorld(rules.kings[rules.side >> 3]); checkX = x; checkZ = z; }
+  if (inCheck) {
+    const [x, z] = squareWorld(rules.kings[rules.side >> 3]); checkX = x; checkZ = z;
+    const [tx, tz] = squareWorld(rules.checkers()[0]); threatX = tx; threatZ = tz;
+  }
   checkGlow = ease(checkGlow, inCheck, 8);
   botLight = ease(botLight, twoPlayer ? 0 : 1, 7);
 
@@ -1441,6 +1512,7 @@ function step(dt) {
     if (was <= 1.4 && overAge > 1.4) textDirty = true;
   }
   if (promo && (promo.age += dt) >= CFG.promoWait) { promo = null; afterMove(); }
+  if (note && (note.age += dt) > 4) { note = null; textDirty = true; }
   if (press) {
     press.age += dt;
     const king = pieceAt[press.sq];
@@ -1463,7 +1535,7 @@ function step(dt) {
   }
   // The bot waits while a king is held, so it can't move the king out from under you.
   if (reply && !press && clock - thinkStart >= CFG.minThink && !pieces.some(p => p.t < 1)) applyReply();
-  if (textDirty || thinking || reply || promo) active = active || textDirty || !!promo;
+  if (textDirty || thinking || reply || promo || note) active = active || textDirty || !!promo || !!note;
   return active;
 }
 let marksMoved = true;
@@ -1502,6 +1574,7 @@ function render() {
   gl.uniform4fv(sim.u.uA, dataA);
   gl.uniform4fv(sim.u.uB, dataB);
   gl.uniform4f(sim.u.uCheck, checkX, checkZ, 0, checkGlow);
+  gl.uniform4f(sim.u.uThreat, threatX, threatZ, 0, checkGlow);
   gl.uniform4f(sim.u.uPips, twoPlayer ? 0 : 1, !twoPlayer && level >= 1 ? 1 : 0, !twoPlayer && level >= 2 ? 1 : 0, botLight);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, profTex); gl.uniform1i(sim.u.uProf, 0);
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, marksTex); gl.uniform1i(sim.u.uMarks, 1);
@@ -1532,7 +1605,7 @@ function render() {
 // ---- loading a saved game --------------------------------------------------------
 function loadGame(data) {
   rules.setup();
-  played = []; gameOver = null; promo = null; press = null; selected = hovered = -1; lastFrom = lastTo = -1; thinking = false; reply = null;
+  played = []; gameOver = null; promo = null; press = null; note = null; selected = hovered = -1; lastFrom = lastTo = -1; thinking = false; reply = null;
   requestId++;
   humanWhite = !data || data.white !== false;
   twoPlayer = !!(data && data.two);

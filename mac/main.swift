@@ -1,5 +1,6 @@
 import Carbon.HIToolbox
 import Cocoa
+import CoreLocation
 import WebKit
 
 // Hosts a web scene behind the desktop icons, one window per display, and
@@ -7,12 +8,14 @@ import WebKit
 
 private let agentLabel = "com.local.asciiwallpapers"
 private let sceneKey = "scene"
+private let placeKey = "place"
 
 private struct Scene: Decodable {
     let id: String       // file name in web/, without .html
     let title: String
     let stillJS: String?  // renders the lock screen frame as a PNG data URL; nil leaves
                           // the lock screen and saver alone while a scene is unfinished
+    let location: Bool?   // true if the scene follows the real weather, so needs to know where this Mac is
 }
 
 /// The scene list is shared between platforms and lives in web/scenes.json.
@@ -104,7 +107,7 @@ final class Wall: NSObject, WKNavigationDelegate {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, CLLocationManagerDelegate {
     private var walls: [Wall] = []
     private var status: NSStatusItem!
     private var sceneItems: [NSMenuItem] = []
@@ -116,6 +119,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKey: EventHotKeyRef?
     private var sceneIndex = 0
     private var pressedWall: Wall?
+    private var locator: CLLocationManager?
+    private var locationTimer: Timer?
 
     private var agentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -140,6 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         buildMenu()
         registerHotKey()
         syncSaver()
+        syncLocation()
 
         NotificationCenter.default.addObserver(
             self, selector: #selector(screensChanged),
@@ -166,6 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let i = spare.firstIndex(where: { $0.adopt(screen) }) { return spare.remove(at: i) }
             return Wall(screen: screen, page: currentPage) { [weak self] wall in
                 if self?.paused == true { wall.call("ascii.setPaused(true)") }
+                self?.sendPlace(to: [wall])
                 self?.applyStill(to: wall)
             }
         }
@@ -191,6 +198,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastCursor = NSPoint(x: -1, y: -1)
         walls.forEach { $0.load(currentPage) }
         syncSaver()
+        syncLocation()
+    }
+
+    // MARK: Location
+
+    /// A scene that follows the real weather is told roughly where this Mac is.
+    /// Nothing is asked of macOS until such a scene is chosen, and the place is
+    /// rounded to about a kilometre before it leaves this app.
+    private func syncLocation() {
+        locationTimer?.invalidate()
+        locationTimer = nil
+        guard scenes[sceneIndex].location == true else { return }
+        if locator == nil {
+            let made = CLLocationManager()
+            made.delegate = self
+            made.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+            locator = made
+        }
+        locator?.requestWhenInUseAuthorization()
+        locator?.requestLocation()
+        let timer = Timer(timeInterval: 2 * 3600, repeats: true) { [weak self] _ in self?.locator?.requestLocation() }
+        RunLoop.main.add(timer, forMode: .common)
+        locationTimer = timer
+    }
+
+    /// Passes the last known place to the pages. It is kept between launches so the
+    /// weather still works when the location can't be read.
+    private func sendPlace(to targets: [Wall]? = nil) {
+        guard scenes[sceneIndex].location == true,
+              let place = UserDefaults.standard.array(forKey: placeKey) as? [Double], place.count == 2 else { return }
+        (targets ?? walls).forEach { $0.call("window.ascii&&ascii.locate&&ascii.locate(\(place[0]),\(place[1]))") }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let c = locations.last?.coordinate else { return }
+        UserDefaults.standard.set([(c.latitude * 100).rounded() / 100, (c.longitude * 100).rounded() / 100], forKey: placeKey)
+        sendPlace()
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard scenes[sceneIndex].location == true else { return }
+        let status = manager.authorizationStatus
+        if status == .authorizedAlways || status == .authorized { manager.requestLocation() }
     }
 
     // MARK: Lock screen and screen saver

@@ -49,6 +49,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key><string>1.2</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSLocationUsageDescription</key><string>Some wallpapers show the real weather where you are.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>Some wallpapers show the real weather where you are.</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
