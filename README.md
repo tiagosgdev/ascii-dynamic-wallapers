@@ -10,6 +10,7 @@ Animated, interactive ASCII-art desktop wallpapers for macOS. Each scene runs li
 | **Koi Pond** | Koi swim around the pond | Drops food and the fish swarm to it | Scares the fish | Nothing |
 | **Chess** | Your game waits while a warm light drifts across the board | Click a piece, then a square | Lifts your pieces, shows their legal moves and names any piece | Orbits the camera |
 | **Lighthouse** | A lighthouse on its rock turns its beam through the mist, the lamp's path glitters on moving water, and a Portuguese nau rides at anchor under a stern lantern | The Nau fires a gun at the spot on the sea you clicked: the flash lights her up, smoke drifts off downwind and the shot throws up spray and rings | Nothing | Nothing |
+| **Dark** | A plain black screen, with nothing running | Nothing | Nothing | Nothing |
 
 ### Chess
 
